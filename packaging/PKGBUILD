@@ -1,7 +1,7 @@
 # Builds from the local source tree: cd packaging && makepkg -si
 pkgname=predator-sense
 pkgver=0.1.16
-pkgrel=4
+pkgrel=5
 pkgdesc="Performance modes, fans, RGB keyboard, battery and DTS:X Ultra sound for the Acer Predator PHN16-72"
 arch=('x86_64')
 license=('GPL-2.0-or-later')

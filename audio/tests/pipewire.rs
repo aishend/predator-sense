@@ -408,9 +408,11 @@ fn service_runs_follows_the_output_and_switches_modes() {
     assert!(String::from_utf8_lossy(&status.stdout).contains(&format!("running (node {filter})")));
 
     show_log();
-    // Stopping the service takes its PipeWire process along.
-    let _ = svc.0.kill();
-    let _ = svc.0.wait();
+    // Stopping the service as systemd does (SIGTERM): it exits cleanly and takes its PipeWire process along.
+    unsafe { libc::kill(svc.0.id() as i32, libc::SIGTERM) };
+    let status = svc.0.wait().unwrap();
+    assert!(status.success(), "the service did not stop cleanly: {status}");
+    assert!(std::fs::read_to_string(&log).unwrap().contains("stopping (signal 15)"));
     wait_for("the filter to go away", || dump().node_id(&node).is_none().then_some(()));
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("predator-audio");
     let _ = std::fs::remove_file(runtime.join(format!("{node}.conf")));

@@ -114,6 +114,10 @@ fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
     // orphaned PipeWire filter behind.
     unsafe {
         cmd.pre_exec(|| {
+            // The service blocks SIGTERM for its own use (exit_on_signal); the child must not inherit that.
+            let mut none: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
             Ok(())
         })
@@ -122,7 +126,27 @@ fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
 }
 
 /// Run until PipeWire or the monitor stops (systemd restarts the service).
+/// Stop cleanly on SIGTERM/SIGINT (systemd stop, Ctrl-C), with a line in the journal; the PipeWire
+/// processes follow (they get SIGTERM when this process ends, see [`spawn`]). The signals are blocked
+/// before any thread or child starts, so only the waiting thread receives them.
+fn exit_on_signal() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig = 0;
+            libc::sigwait(&set, &mut sig);
+            eprintln!("predator-audio: stopping (signal {sig})");
+            std::process::exit(0);
+        });
+    }
+}
+
 pub fn run() -> Result<(), String> {
+    exit_on_signal();
     if !crate::dts_dir().join("dtstech64.dll").exists() {
         eprintln!("predator-audio: no DTS files in {}; run `predator-audio setup`. Audio passes through.", crate::dts_dir().display());
     }

@@ -138,3 +138,20 @@ fn predatorctl_drives_the_simulated_daemon() {
     assert!(!o.status.success(), "an unknown option was accepted");
     assert_eq!(sim.run(&["status"]).lines().next(), before.lines().next());
 }
+
+/// `predatorctl dptf` reads the firmware's tables itself (no daemon, no root): on this laptop the four
+/// modes' targets and what is applied; elsewhere a clear error.
+#[test]
+fn predatorctl_dptf_report() {
+    let o = Command::new(env!("CARGO_BIN_EXE_predatorctl")).arg("dptf").output().unwrap();
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    if std::path::Path::new("/sys/bus/platform/devices/INTC10A0:00/data_vault").exists() {
+        assert!(o.status.success(), "{err}");
+        for t in ["_Quiet", "_Default", "_Peformance", "_Turbo", "ODVP0", "PL1 max"] {
+            assert!(out.contains(t), "{t} missing:\n{out}");
+        }
+        assert!(out.lines().last().is_some_and(|l| l.starts_with("matches ") || l.starts_with("differs ")), "{out}");
+    } else {
+        assert!(!o.status.success() && err.contains("data_vault"), "{err}");
+    }
+}
