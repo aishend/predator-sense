@@ -1,12 +1,16 @@
 # Builds from the local source tree: cd packaging && makepkg -si
 pkgname=predator-sense
-pkgver=0.1.13
-pkgrel=1
-pkgdesc="Performance modes, fans, RGB keyboard and battery for the Acer Predator PHN16-72"
+pkgver=0.1.16
+pkgrel=3
+pkgdesc="Performance modes, fans, RGB keyboard, battery and DTS:X Ultra sound for the Acer Predator PHN16-72"
 arch=('x86_64')
 license=('GPL-2.0-or-later')
 depends=('dkms' 'gtk4' 'libadwaita' 'polkit' 'dbus')
-optdepends=('nvidia-utils: GPU monitoring and the Turbo GPU overclock')
+optdepends=('nvidia-utils: GPU monitoring and the Turbo GPU overclock'
+            'pipewire: DTS:X Ultra sound (predator-audio)'
+            'wireplumber: DTS:X Ultra sound (predator-audio)'
+            "unzip: installing Acer's DTS files and headphone profiles (predator-audio setup, headphones import)"
+            'deepfilternet-ladspa: Purified Voice, noise suppression on the microphone (predator-audio voice on)')
 makedepends=('cargo')
 conflicts=('predator-sense-linux')
 install=predator-sense.install
@@ -21,7 +25,10 @@ build() {
 
 package() {
     local d="$_root/data" t="$srcdir/target/release"
-    install -Dm755 "$t"/{predator-sensed,predatorctl,predator-sense} -t "$pkgdir/usr/bin"
+    install -Dm755 "$t"/{predator-sensed,predatorctl,predator-sense,predator-audio} -t "$pkgdir/usr/bin"
+    # DTS plugin loaded by PipeWire's filter-chain; Acer's engine and tuning come from `predator-audio setup`
+    install -Dm755 "$t/libpredator_audio.so" -t "$pkgdir/usr/lib/predator-audio"
+    install -Dm644 "$d/predator-audio.service" "$d/predator-voice.service" -t "$pkgdir/usr/lib/systemd/user"
     install -Dm644 "$d/predator-sensed.service" -t "$pkgdir/usr/lib/systemd/system"
     install -Dm644 "$d/predator-sense-agent.service" -t "$pkgdir/usr/lib/systemd/user"
     install -Dm644 "$d/power-profiles-daemon.conf" "$pkgdir/usr/lib/systemd/system/power-profiles-daemon.service.d/predator-sense.conf"

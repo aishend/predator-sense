@@ -6,6 +6,14 @@ _restart_agents() {
         systemctl --user -M "$u@" try-restart predator-sense-agent.service 2>/dev/null || true
     done
 }
+# predator-audio is not enabled here: it needs Acer's files first, and must not run next to another DTS
+# service (AcerUltraX). Users run `predator-audio setup` then `systemctl --user enable --now predator-audio`.
+# predator-voice (Purified Voice) likewise: `predator-audio voice on`.
+_restart_audio() {
+    for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
+        systemctl --user -M "$u@" try-restart predator-audio.service predator-voice.service 2>/dev/null || true
+    done
+}
 post_install() {
     systemctl daemon-reload
     systemctl try-restart power-profiles-daemon.service || true # picks up --block-driver platform_profile
@@ -18,6 +26,7 @@ post_upgrade() {
     rm -f /etc/systemd/user/graphical-session.target.wants/predator-sense-alerts.service # renamed to -agent
     systemctl --global enable predator-sense-agent.service || true
     _restart_agents
+    _restart_audio
 }
 pre_remove() {
     systemctl disable --now predator-sensed.service || true

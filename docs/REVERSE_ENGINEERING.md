@@ -230,3 +230,48 @@ Behaviour that exists in Acer's code and is reproduced here:
 * separate AC/DC modes with the battery lock, Quiet → Auto fans, the per-mode
   GPU clock profile;
 * `SetBatteryHealthControl` returns a 16-bit `uReturn`.
+
+## 11. Power limits per mode (Intel DTT / DPTF)
+
+On Windows the operating mode does not set the CPU's power limits itself: Intel's Dynamic Tuning Technology
+reads the mode from the firmware and applies Acer's limits for it. Linux has no DTT, so the CPU ran at
+PL1 115 W in every mode. `predator-sensed` now does DTT's part (`daemon/src/dptf.rs`).
+
+Source: the firmware's DPTF data vault, exported by the kernel at
+`/sys/bus/platform/devices/INTC10A0:00/data_vault` (GDDV).
+
+* Layout: a 0x94-byte header, then `REPO` and an LZMA ("alone" format) stream. Unpacked, it is a key store
+  (`KEYS`): records `u32 flags, u32 key length, key, u32 type, u32 value length, value`. Values are ACPI
+  packages: integer = `4, u64`, string = `8, u64 length, bytes`.
+* `/participants/.../apat` (adaptive actions): rows `target, name, participant, domain, code, argument`,
+  arguments as decimal text. The rows for each target give PL1 max/min, PL2 and the TCC offset.
+* `/.../apct` (adaptive conditions): `revision`, then per target `{target, count, conditions}`; a condition is
+  `kind, device, domain, comparison, argument`, followed by an operator except after the last one.
+  Kind 19 is `Oem0`, the firmware's `ODVP0` value; kind 1 is the default target.
+* `ODVP0`, set by the firmware from the WMI operating mode: Quiet 0, Balanced 1, Performance 2, Turbo 3, 4
+  or 5 (targets `_X6_`, `_X4_`, `_X2_`; this laptop on AC gave 4). Values 6–11 are the same targets for
+  the other board (JH83T).
+
+Acer's targets on this laptop (BIOS V1.20):
+
+| Mode | ODVP0 | PL1 max (min) | PL2 | TCC offset |
+|---|---|---|---|---|
+| Quiet | 0 | 55 W (25 W) | 157 W | 8 °C |
+| Balanced | 1 | 85 W (35 W) | 157 W | 8 °C |
+| Performance | 2 | 95 W (45 W) | 157 W | 0 |
+| Turbo | 3, 4 / 5 | 115 W (60 W / 55 W) | 157 W | 0 |
+
+Applying them: PL1/PL2 through `/sys/class/powercap/intel-rapl-mmio:0` (the MMIO limits DTT itself writes),
+the TCC offset through the thermal cooling device "TCC Offset". Only values that differ are written.
+
+Timing: the firmware updates `ODVP0` some time *after* the WMI mode change returns, and then notifies
+the INT3400 device. The kernel turns that into a uevent on its thermal zone
+(`NAME=INT3400 Thermal`, `EVENT=6`). `predator-sensed` listens for that uevent (netlink, no polling) and applies
+the target for the new `ODVP0`, as well as at startup and after resume. Reading `ODVP0` right after the mode
+change gives the previous mode's value.
+
+Not done: DTT's passive tables (PSVT), which lower the limits further from temperatures. They would mean
+reading the EC sensors in a loop, which are SMM calls that stall every core. The firmware's own thermal
+protection still applies.
+
+`predatorctl dptf` prints the table, the current `ODVP0` and whether the applied limits match.
