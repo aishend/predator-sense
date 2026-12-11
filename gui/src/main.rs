@@ -40,12 +40,13 @@ fn build(app: &adw::Application) {
     brand.append(&widgets::label("PREDATOR", "brand-text"));
     sidebar.append(&brand);
 
-    let pages: [(&str, &str, gtk::Widget); 6] = [
+    let pages: [(&str, &str, gtk::Widget); 7] = [
         ("Dashboard", "computer-symbolic", pages::home(&ctx)),
         ("Monitor", "predator-monitor-symbolic", pages::monitor(&ctx)),
         ("Modes", "power-profile-performance-symbolic", pages::modes(&ctx)),
         ("Fan Control", "weather-windy-symbolic", pages::fans(&ctx)),
         ("Lighting", "keyboard-brightness-symbolic", pages::lighting(&ctx)),
+        ("Audio", "audio-speakers-symbolic", pages::audio(&ctx.toast)),
         ("Battery & System", "battery-symbolic", pages::battery(&ctx)),
     ];
     // `predator-sense --page fans` opens on that page

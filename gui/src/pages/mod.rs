@@ -1,6 +1,8 @@
+mod audio;
 mod fans;
 mod lighting;
 
+pub use audio::audio;
 pub use fans::fans;
 pub use lighting::lighting;
 
@@ -67,6 +69,16 @@ fn fmt(v: &Value, unit: &str) -> String {
 
 // ---------------------------------------------------------------- Dashboard
 
+/// The driver version from `/proc/driver/nvidia/version`: the first version-looking word of its NVRM line.
+/// The proprietary module says "Kernel Module  550.120", the open one "Kernel Module for x86_64  620.85.02".
+fn nvidia_driver_version(text: &str) -> String {
+    let nvrm = text.lines().find(|l| l.starts_with("NVRM")).unwrap_or("");
+    nvrm.split_whitespace()
+        .find(|w| w.contains('.') && w.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+        .unwrap_or("")
+        .to_owned()
+}
+
 fn specs() -> Vec<(&'static str, &'static str, String)> {
     let cpu = read("/proc/cpuinfo");
     let threads = cpu.lines().filter(|l| l.starts_with("processor")).count();
@@ -74,7 +86,7 @@ fn specs() -> Vec<(&'static str, &'static str, String)> {
     let gpu = std::fs::read_dir("/proc/driver/nvidia/gpus").ok().and_then(|mut d| d.next()).and_then(|e| e.ok())
         .map(|e| read(&format!("{}/information", e.path().display())));
     let gpu_model = gpu.as_deref().and_then(|g| field(g, "Model")).unwrap_or("NVIDIA GeForce RTX 4060 Laptop GPU");
-    let driver = read("/proc/driver/nvidia/version").split_whitespace().skip_while(|w| *w != "Module").nth(1).unwrap_or("").to_owned();
+    let driver = nvidia_driver_version(&read("/proc/driver/nvidia/version"));
     let mem_kb: f64 = field(&read("/proc/meminfo"), "MemTotal").and_then(|v| v.split(' ').next()?.parse().ok()).unwrap_or(0.0);
     let disks: Vec<String> = std::fs::read_dir("/sys/block").into_iter().flatten().flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with("nvme"))
@@ -379,4 +391,19 @@ pub fn battery(ctx: &Rc<Ctx>) -> gtk::Widget {
         lcd.set_active(st["lcd_overdrive"] == true);
     });
     sw.upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nvidia_driver_version;
+
+    #[test]
+    fn nvidia_driver_version_from_both_modules() {
+        let open = "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  620.85.02  Release Build  (notroot@)  Mon Dec  7 10:33:24 UTC 2026\nGCC version:  gcc 15.2";
+        assert_eq!(nvidia_driver_version(open), "620.85.02");
+        let proprietary = "NVRM version: NVIDIA UNIX x86_64 Kernel Module  550.120  Fri Sep 13 10:10:01 UTC 2024\nGCC version: gcc 14.2.1";
+        assert_eq!(nvidia_driver_version(proprietary), "550.120");
+        assert_eq!(nvidia_driver_version(""), "");
+        assert_eq!(nvidia_driver_version("GCC version:  gcc 15.2.1"), "", "only the NVRM line");
+    }
 }
