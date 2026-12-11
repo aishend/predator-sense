@@ -97,6 +97,7 @@ sound output.
 | Filter controls now | `pw-dump` → the `predator_dts` node's Props (`dts:Mode`, `dts:Output`, `dts:Headphone`) |
 | Generated PipeWire configs | `$XDG_RUNTIME_DIR/predator-audio/*.conf` |
 | State | `predator-audio status --json` |
+| Everything at once, to share | `predatorctl report` (versions, state, last 48 h of logs) |
 
 ## Tests
 

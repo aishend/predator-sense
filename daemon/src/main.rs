@@ -25,14 +25,32 @@ fn parse<T: serde::de::DeserializeOwned>(j: &str) -> fdo::Result<T> {
     serde_json::from_str(j).map_err(|e| fdo::Error::InvalidArgs(e.to_string()))
 }
 
+/// Who sent a request, for the journal: "predator-sense[1234]", from the sender's process.
+async fn caller(c: &Connection, h: &Header<'_>) -> String {
+    let Some(sender) = h.sender() else { return "?".into() };
+    let pid = match fdo::DBusProxy::new(c).await {
+        Ok(p) => p.get_connection_unix_process_id(sender.clone().into()).await.ok(),
+        Err(_) => None,
+    };
+    match pid {
+        Some(pid) => {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            format!("{}[{pid}]", comm.trim())
+        }
+        None => sender.to_string(),
+    }
+}
+
 impl Bus {
-    async fn check(&self, c: &Connection, h: &Header<'_>) -> fdo::Result<()> {
+    /// Check that the sender may change settings; gives who it is, for the journal.
+    async fn check(&self, c: &Connection, h: &Header<'_>) -> fdo::Result<String> {
+        let who = caller(c, h).await;
         if !self.auth {
-            return Ok(());
+            return Ok(who);
         }
         let sender = h.sender().ok_or_else(|| fdo::Error::AccessDenied("no sender".into()))?;
         if fdo::DBusProxy::new(c).await?.get_connection_unix_user(sender.clone().into()).await? == 0 {
-            return Ok(()); // root, e.g. sudo predatorctl
+            return Ok(who); // root, e.g. sudo predatorctl
         }
         let subject = ("system-bus-name", HashMap::from([("name", Value::from(sender.as_str()))]));
         let reply = c
@@ -45,11 +63,22 @@ impl Bus {
             )
             .await?;
         let (ok, _, _): (bool, bool, HashMap<String, String>) = reply.body().deserialize()?;
-        if ok { Ok(()) } else { Err(fdo::Error::AccessDenied("not authorized".into())) }
+        if ok {
+            Ok(who)
+        } else {
+            eprintln!("request from {who} refused: not authorized by polkit");
+            Err(fdo::Error::AccessDenied("not authorized".into()))
+        }
     }
 
-    fn run(&self, f: impl FnOnce(&mut Daemon) -> daemon::R) -> fdo::Result<()> {
-        f(&mut self.d.lock().unwrap()).map_err(fdo::Error::Failed)
+    /// Carry out a request, with one journal line: what, who asked, and how it went.
+    fn run(&self, who: &str, what: &str, f: impl FnOnce(&mut Daemon) -> daemon::R) -> fdo::Result<()> {
+        let r = f(&mut self.d.lock().unwrap());
+        match &r {
+            Ok(()) => eprintln!("request {what} from {who}: done"),
+            Err(e) => eprintln!("request {what} from {who}: failed: {e}"),
+        }
+        r.map_err(fdo::Error::Failed)
     }
 }
 
@@ -74,37 +103,37 @@ impl Bus {
         serde_json::json!({ "cpu_temp": cpu, "gpu_temp": gpu }).to_string()
     }
     async fn set_mode(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8) -> fdo::Result<()> {
-        self.check(c, &h).await?;
-        self.run(|d| d.set_mode(mode))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetMode {mode}"), |d| d.set_mode(mode))
     }
     async fn set_charger_mode(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8) -> fdo::Result<()> {
-        self.check(c, &h).await?;
-        self.run(|d| d.set_policy(true, mode))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetChargerMode {mode}"), |d| d.set_policy(true, mode))
     }
     async fn set_battery_mode(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8) -> fdo::Result<()> {
-        self.check(c, &h).await?;
-        self.run(|d| d.set_policy(false, mode))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetBatteryMode {mode}"), |d| d.set_policy(false, mode))
     }
     /// Settings of one mode (`mode`), applied at once when it is the current mode.
     async fn set_fan(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8, json: &str) -> fdo::Result<()> {
         let f: Fan = parse(json)?;
-        self.check(c, &h).await?;
-        self.run(|d| d.set_fan(mode, f))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetFan mode {mode} {json}"), |d| d.set_fan(mode, f))
     }
     async fn set_light(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8, json: &str) -> fdo::Result<()> {
         let l: Light = parse(json)?;
-        self.check(c, &h).await?;
-        self.run(|d| d.set_light(mode, l, false))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetLight mode {mode} {json}"), |d| d.set_light(mode, l, false))
     }
     async fn set_rear(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, mode: u8, json: &str) -> fdo::Result<()> {
         let l: Light = parse(json)?;
-        self.check(c, &h).await?;
-        self.run(|d| d.set_light(mode, l, true))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetRear mode {mode} {json}"), |d| d.set_light(mode, l, true))
     }
     async fn set_option(&self, #[zbus(connection)] c: &Connection, #[zbus(header)] h: Header<'_>, key: &str, json: &str) -> fdo::Result<()> {
         let v: serde_json::Value = parse(json)?;
-        self.check(c, &h).await?;
-        self.run(|d| d.set_option(key, &v))
+        let who = self.check(c, &h).await?;
+        self.run(&who, &format!("SetOption {key} {json}"), |d| d.set_option(key, &v))
     }
     #[zbus(signal)]
     async fn state_changed(e: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
@@ -131,6 +160,7 @@ fn exit_on_signal() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     exit_on_signal();
     let sim = std::env::args().any(|a| a == "--simulate");
+    eprintln!("predator-sensed {} starting{}", env!("CARGO_PKG_VERSION"), if sim { " (simulated firmware)" } else { "" });
     let d = Daemon::new(sim).map_err(|e| format!("/dev/predator-wmi: {e} (is the predator_wmi module loaded?)"))?;
     let d = Arc::new(Mutex::new(d));
     let builder = if sim { zbus::blocking::connection::Builder::session()? } else { zbus::blocking::connection::Builder::system()? };

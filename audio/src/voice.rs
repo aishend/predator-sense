@@ -129,7 +129,12 @@ pub fn run() -> Result<(), String> {
     let conf = runtime.join(format!("{}.conf", o.node));
     std::fs::write(&conf, config(&o)).map_err(|e| format!("{}: {e}", conf.display()))?;
     let target = o.target.as_deref().unwrap_or("the default microphone");
-    eprintln!("predator-audio: Purified Voice with {} in front of {target} ({})", o.plugin.display(), conf.display());
+    eprintln!(
+        "predator-audio {}: Purified Voice with {} in front of {target} ({})",
+        env!("CARGO_PKG_VERSION"),
+        o.plugin.display(),
+        conf.display()
+    );
     Err(format!("pipewire: {}", Command::new("pipewire").arg("-c").arg(&conf).exec()))
 }
 

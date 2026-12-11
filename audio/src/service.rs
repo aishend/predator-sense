@@ -147,6 +147,7 @@ fn exit_on_signal() {
 
 pub fn run() -> Result<(), String> {
     exit_on_signal();
+    eprintln!("predator-audio {} starting: DTS files in {}", env!("CARGO_PKG_VERSION"), crate::dts_dir().display());
     if !crate::dts_dir().join("dtstech64.dll").exists() {
         eprintln!("predator-audio: no DTS files in {}; run `predator-audio setup`. Audio passes through.", crate::dts_dir().display());
     }

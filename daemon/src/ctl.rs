@@ -14,7 +14,8 @@ const USAGE: &str = "usage: predatorctl status
        predatorctl rear #rrggbb [brightness]
        predatorctl set <option> <json value>    e.g. set battery_limit true
        predatorctl agent     user service: screen Hz for charger/battery, 95 °C alerts
-       predatorctl dptf      Acer's CPU power limits per mode (BIOS tables) and what is applied";
+       predatorctl dptf      Acer's CPU power limits per mode (BIOS tables) and what is applied
+       predatorctl report [FILE]   versions, state and the last 48 h of logs of every part, in one file to share";
 
 const MODES: [(&str, u8); 5] = [("quiet", 0), ("balanced", 1), ("performance", 4), ("turbo", 5), ("eco", 6)];
 
@@ -23,6 +24,9 @@ fn main() {
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     if a == ["dptf"] {
         return dptf_report();
+    }
+    if let ["report", rest @ ..] = a.as_slice() {
+        return report(rest.first().copied());
     }
     let bus = if std::env::var_os("PREDATOR_SIM").is_some() { zbus::blocking::Connection::session() } else { zbus::blocking::Connection::system() };
     let conn = bus.unwrap_or_else(|e| fail(&e.to_string()));
@@ -90,6 +94,7 @@ fn panel() -> Option<(u32, String, f64)> {
 ///   set by hand in between is left alone;
 /// - desktop notification at 95 °C, again only after the part cooled below 85 °C and at most every 10 min.
 fn agent(sys: &zbus::blocking::Connection) -> ! {
+    eprintln!("predatorctl agent {} starting", env!("CARGO_PKG_VERSION"));
     let session = zbus::blocking::Connection::session().unwrap_or_else(|e| fail(&e.to_string()));
     // started before Hyprland exported its socket to systemd: find the instance ourselves
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
@@ -197,6 +202,64 @@ fn dptf_report() {
         Some(t) => println!("differs from {} (is predator-sensed running and up to date?)", t.name),
         None => println!("no Acer target for this ODVP0"),
     }
+}
+
+/// One file with everything needed to look into a problem later: versions, the state of every part and the
+/// journal of its services. Nothing is sent anywhere; the user decides whom to give it to.
+fn report(path: Option<&str>) {
+    use std::{fmt::Write, process::Command};
+    let run = |cmd: &str, args: &[&str]| -> String {
+        match Command::new(cmd).args(args).output() {
+            Ok(o) => {
+                let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
+                t.push_str(&String::from_utf8_lossy(&o.stderr));
+                if !o.status.success() {
+                    let _ = write!(t, "({cmd} exited with {})", o.status);
+                }
+                t
+            }
+            Err(e) => format!("({cmd}: {e})"),
+        }
+    };
+    let me = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "predatorctl".into());
+    let read = |p: &str| std::fs::read_to_string(p).map(|s| s.trim().to_owned()).unwrap_or_else(|e| format!("({e})"));
+    let since = "-48h";
+    let sections: Vec<(&str, String)> = vec![
+        ("versions", format!(
+            "predatorctl {}\n{}kernel {}\nBIOS {}\nmodel {}",
+            env!("CARGO_PKG_VERSION"),
+            run("pacman", &["-Q", "predator-sense", "pipewire", "wireplumber", "deepfilternet-ladspa"]),
+            read("/proc/sys/kernel/osrelease"),
+            read("/sys/class/dmi/id/bios_version"),
+            read("/sys/class/dmi/id/product_name"),
+        )),
+        ("predatorctl status", run(&me, &["status"])),
+        ("predatorctl dptf", run(&me, &["dptf"])),
+        ("predator-audio status", run("predator-audio", &["status", "--json"])),
+        ("predator-audio headphones", run("predator-audio", &["headphones"])),
+        ("services", run("systemctl", &["--no-pager", "status", "predator-sensed"])
+            + &run("systemctl", &["--user", "--no-pager", "status", "predator-audio", "predator-voice", "predator-sense-agent"])),
+        ("sound devices", run("wpctl", &["status"])),
+        ("journal predator-sensed", run("journalctl", &["--no-pager", "-o", "short-iso", "--since", since, "-u", "predator-sensed"])),
+        ("journal user services", run("journalctl", &[
+            "--user", "--no-pager", "-o", "short-iso", "--since", since,
+            "-u", "predator-audio", "-u", "predator-voice", "-u", "predator-sense-agent",
+        ])),
+        ("kernel: predator_wmi and acer_wmi", run("journalctl", &["-k", "--no-pager", "-o", "short-iso", "--since", since, "--grep", "predator|acer|wmi"])),
+    ];
+    let mut text = String::new();
+    for (title, body) in sections {
+        let _ = writeln!(text, "===== {title} =====\n{}\n", body.trim_end());
+    }
+    let file = match path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let stamp = run("date", &["+%Y%m%d-%H%M%S"]);
+            std::env::temp_dir().join(format!("predator-sense-report-{}.txt", stamp.trim()))
+        }
+    };
+    std::fs::write(&file, text).unwrap_or_else(|e| fail(&format!("{}: {e}", file.display())));
+    println!("{}", file.display());
 }
 
 fn fail(msg: &str) -> ! {

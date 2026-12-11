@@ -27,6 +27,7 @@ impl Drop for Proc {
 
 struct Sim {
     bus: String,
+    log: std::path::PathBuf,
     _dbus: Proc,
     _daemon: Proc,
 }
@@ -44,13 +45,14 @@ impl Sim {
         BufReader::new(dbus.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
         let bus = line.trim().to_owned();
         assert!(bus.starts_with("unix:"), "dbus-daemon printed {bus:?}");
+        let log = std::env::temp_dir().join(format!("predator-sim-{}.log", std::process::id()));
         let daemon = Command::new(env!("CARGO_BIN_EXE_predator-sensed"))
             .arg("--simulate")
             .env("DBUS_SESSION_BUS_ADDRESS", &bus)
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap();
-        let sim = Sim { bus, _dbus: dbus, _daemon: Proc(daemon) };
+        let sim = Sim { bus, log, _dbus: dbus, _daemon: Proc(daemon) };
         let start = Instant::now();
         while !sim.ctl(&["status"]).status.success() {
             assert!(start.elapsed() < Duration::from_secs(10), "the simulated daemon never answered");
@@ -137,6 +139,35 @@ fn predatorctl_drives_the_simulated_daemon() {
     assert!(!o.stderr.is_empty(), "the refusal says why");
     assert!(!o.status.success(), "an unknown option was accepted");
     assert_eq!(sim.run(&["status"]).lines().next(), before.lines().next());
+
+    // The journal says which version started, and every request: what, who asked, how it went.
+    let log = std::fs::read_to_string(&sim.log).unwrap();
+    assert!(log.starts_with(&format!("predator-sensed {} starting (simulated firmware)", env!("CARGO_PKG_VERSION"))), "{log}");
+    for line in ["request SetMode 5 from predatorctl[", "request SetBatteryMode 6 from predatorctl[", "request SetOption battery_limit true from predatorctl["] {
+        assert!(log.lines().any(|l| l.starts_with(line) && l.ends_with(": done")), "no {line:?} in:\n{log}");
+    }
+    assert!(log.lines().any(|l| l.starts_with("request SetOption no_such_option 1 from predatorctl[") && l.contains(": failed: ")), "{log}");
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.log);
+    }
+}
+
+/// `predatorctl report` gathers everything into one file, whatever is missing.
+#[test]
+fn predatorctl_report_has_every_section() {
+    let file = std::env::temp_dir().join(format!("predator-report-{}.txt", std::process::id()));
+    let o = Command::new(env!("CARGO_BIN_EXE_predatorctl")).args(["report", file.to_str().unwrap()]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), file.to_str().unwrap());
+    let text = std::fs::read_to_string(&file).unwrap();
+    for s in ["versions", "predatorctl status", "predatorctl dptf", "predator-audio status", "services", "sound devices", "journal predator-sensed", "journal user services"] {
+        assert!(text.contains(&format!("===== {s} =====")), "no {s} section");
+    }
+    assert!(text.contains(&format!("predatorctl {}", env!("CARGO_PKG_VERSION"))));
+    std::fs::remove_file(&file).unwrap();
 }
 
 /// `predatorctl dptf` reads the firmware's tables itself (no daemon, no root): on this laptop the four

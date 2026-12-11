@@ -42,6 +42,17 @@ predator-audio setup && systemctl --user enable --now predator-audio
 predator-audio voice on   # optional, needs deepfilternet-ladspa
 ```
 
+## When something goes wrong
+
+```sh
+predatorctl report        # writes one file: versions, state of every part, last 48 h of their logs
+```
+
+Every change the services make is in the journal with its cause: requests from the app or `predatorctl`
+(with the program that sent them and the result), mode changes from the mode key, Noctalia or the
+charger, the power limits applied, sound output and headphone changes. Live:
+`journalctl -fu predator-sensed` and `journalctl --user -fu predator-audio -u predator-voice -u predator-sense-agent`.
+
 ## Tests
 
 ```sh
