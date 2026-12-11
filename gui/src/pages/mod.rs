@@ -179,8 +179,12 @@ pub fn monitor(ctx: &Rc<Ctx>) -> gtk::Widget {
     let hist: Rc<RefCell<Vec<VecDeque<f64>>>> = Rc::new(RefCell::new(vec![VecDeque::new(), VecDeque::new()]));
     let chart_card = card("Temperature, last 2 minutes");
     let legend = hbox(16);
-    legend.append(&label("● CPU", "accent"));
-    legend.append(&label("● GPU", "orange"));
+    // One line each: a wrapping label could put "CPU" under its dot.
+    for (text, class) in [("● CPU", "accent"), ("● GPU", "orange")] {
+        let l = label(text, class);
+        l.set_wrap(false);
+        legend.append(&l);
+    }
     chart_card.append(&legend);
     let ch = chart(hist.clone(), vec![CYAN, ORANGE], 100.0, HISTORY);
     chart_card.append(&ch);
