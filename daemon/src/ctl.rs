@@ -2,6 +2,10 @@
 
 use serde_json::{Value, json};
 
+#[path = "dptf.rs"]
+#[allow(dead_code)] // apply() is the daemon's (root)
+mod dptf;
+
 const USAGE: &str = "usage: predatorctl status
        predatorctl mode quiet|balanced|performance|turbo|eco        (now)
        predatorctl charger-mode|battery-mode <mode>               (applied on plug/unplug)
@@ -9,13 +13,17 @@ const USAGE: &str = "usage: predatorctl status
        predatorctl light <effect> [#rrggbb] [brightness]
        predatorctl rear #rrggbb [brightness]
        predatorctl set <option> <json value>    e.g. set battery_limit true
-       predatorctl agent     user service: screen Hz for charger/battery, 90 °C alerts";
+       predatorctl agent     user service: screen Hz for charger/battery, 95 °C alerts
+       predatorctl dptf      Acer's CPU power limits per mode (BIOS tables) and what is applied";
 
 const MODES: [(&str, u8); 5] = [("quiet", 0), ("balanced", 1), ("performance", 4), ("turbo", 5), ("eco", 6)];
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    if a == ["dptf"] {
+        return dptf_report();
+    }
     let bus = if std::env::var_os("PREDATOR_SIM").is_some() { zbus::blocking::Connection::session() } else { zbus::blocking::Connection::system() };
     let conn = bus.unwrap_or_else(|e| fail(&e.to_string()));
     let call = |method: &str, body: &dyn erased::Body| -> String { body.call(&conn, method).unwrap_or_else(|e| fail(&e.to_string())) };
@@ -80,7 +88,7 @@ fn panel() -> Option<(u32, String, f64)> {
 /// - sets the panel refresh rate chosen for charger / battery when the charger is
 ///   plugged or unplugged, at login and after a Hyprland config reload; a rate you
 ///   set by hand in between is left alone;
-/// - desktop notification at 90 °C, again only after the part cooled below 85 °C.
+/// - desktop notification at 95 °C, again only after the part cooled below 85 °C and at most every 10 min.
 fn agent(sys: &zbus::blocking::Connection) -> ! {
     let session = zbus::blocking::Connection::session().unwrap_or_else(|e| fail(&e.to_string()));
     // started before Hyprland exported its socket to systemd: find the instance ourselves
@@ -126,6 +134,7 @@ fn agent(sys: &zbus::blocking::Connection) -> ! {
     });
     let mut last_ac: Option<bool> = None;
     let mut armed = [true; 2];
+    let mut last_alert: [Option<std::time::Instant>; 2] = [None; 2];
     loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let get = |m: &str| erased::Body::call(&(), sys, m).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok());
@@ -145,8 +154,9 @@ fn agent(sys: &zbus::blocking::Connection) -> ! {
         let Some(se) = get("GetTemps") else { continue }; // no firmware calls: they stall the CPU
         for (i, (key, part)) in [("cpu_temp", "CPU"), ("gpu_temp", "GPU")].into_iter().enumerate() {
             match se[key].as_f64() {
-                Some(t) if t >= 90.0 && armed[i] => {
+                Some(t) if t >= 95.0 && armed[i] && last_alert[i].is_none_or(|l| l.elapsed().as_secs() >= 600) => {
                     armed[i] = false;
+                    last_alert[i] = Some(std::time::Instant::now());
                     let hints = std::collections::HashMap::from([("urgency", zbus::zvariant::Value::U8(2))]);
                     let body = format!("{part} is at {t:.0} °C. Check the fans or switch to a quieter mode.");
                     let _ = session.call_method(
@@ -167,6 +177,26 @@ fn agent(sys: &zbus::blocking::Connection) -> ! {
 /// predatorctl changes the settings of the mode that is active now.
 fn now_mode(st: &Value) -> u8 {
     st["mode"].as_u64().unwrap_or(1) as u8
+}
+
+/// Read-only: the tables come from sysfs, which any user can read.
+fn dptf_report() {
+    let targets = dptf::load().unwrap_or_else(|e| fail(&e.to_string()));
+    let mw = |v: Option<u64>| v.map_or("-".into(), |v| format!("{} W", v / 1000));
+    println!("{:<22} {:>5} {:>8} {:>8} {:>8} {:>4}", "Acer target", "ODVP0", "PL1 min", "PL1 max", "PL2", "TCC");
+    for t in &targets {
+        let oem0 = t.oem0.map_or("-".into(), |v| v.to_string());
+        let tcc = t.tcc_offset.map_or("-".into(), |v| v.to_string());
+        println!("{:<22} {:>5} {:>8} {:>8} {:>8} {:>4}", t.name, oem0, mw(t.pl1_min_mw), mw(t.pl1_max_mw), mw(t.pl2_mw), tcc);
+    }
+    let odvp = std::fs::read_to_string(dptf::ODVP0).unwrap_or_default();
+    let (pl1, pl2, tcc) = dptf::applied();
+    println!("\nODVP0 {}  applied: PL1 {}  PL2 {}  TCC offset {}", odvp.trim(), mw(pl1), mw(pl2), tcc.map_or("-".into(), |v| v.to_string()));
+    match dptf::current(&targets) {
+        Some(t) if (pl1, pl2, tcc) == (t.pl1_max_mw, t.pl2_mw, t.tcc_offset) => println!("matches {}", t.name),
+        Some(t) => println!("differs from {} (is predator-sensed running and up to date?)", t.name),
+        None => println!("no Acer target for this ODVP0"),
+    }
 }
 
 fn fail(msg: &str) -> ! {

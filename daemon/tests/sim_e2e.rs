@@ -1,0 +1,140 @@
+//! End to end without the hardware: `predator-sensed --simulate` (fake firmware, nothing written to the
+//! system) on a private D-Bus session bus, driven by the real `predatorctl` the way users and keybinds drive
+//! it. Every command goes through D-Bus, the daemon's logic and back into `predatorctl status`.
+
+use std::{
+    io::{BufRead, BufReader},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Stopped on drop, pass or fail: SIGTERM as systemd sends it (the daemon exits cleanly), else killed.
+struct Proc(Child);
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        for _ in 0..50 {
+            if matches!(self.0.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Sim {
+    bus: String,
+    _dbus: Proc,
+    _daemon: Proc,
+}
+
+impl Sim {
+    fn start() -> Option<Sim> {
+        let mut dbus = match Command::new("dbus-daemon").args(["--session", "--nofork", "--print-address=1"]).stdout(Stdio::piped()).spawn() {
+            Ok(c) => Proc(c),
+            Err(e) => {
+                eprintln!("skipped: no dbus-daemon ({e})");
+                return None;
+            }
+        };
+        let mut line = String::new();
+        BufReader::new(dbus.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let bus = line.trim().to_owned();
+        assert!(bus.starts_with("unix:"), "dbus-daemon printed {bus:?}");
+        let daemon = Command::new(env!("CARGO_BIN_EXE_predator-sensed"))
+            .arg("--simulate")
+            .env("DBUS_SESSION_BUS_ADDRESS", &bus)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let sim = Sim { bus, _dbus: dbus, _daemon: Proc(daemon) };
+        let start = Instant::now();
+        while !sim.ctl(&["status"]).status.success() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the simulated daemon never answered");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Some(sim)
+    }
+
+    fn ctl(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_predatorctl"))
+            .args(args)
+            .env("PREDATOR_SIM", "1")
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.bus)
+            .output()
+            .unwrap()
+    }
+
+    /// Run a command that must succeed, then return `predatorctl status`.
+    fn run(&self, args: &[&str]) -> String {
+        let o = self.ctl(args);
+        assert!(o.status.success(), "predatorctl {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        let s = self.ctl(&["status"]);
+        String::from_utf8_lossy(&s.stdout).into_owned()
+    }
+}
+
+fn line<'a>(status: &'a str, key: &str) -> &'a str {
+    status.lines().find(|l| l.starts_with(key)).unwrap_or_else(|| panic!("no {key} line in:\n{status}"))
+}
+
+#[test]
+fn predatorctl_drives_the_simulated_daemon() {
+    let Some(sim) = Sim::start() else { return };
+    let first = sim.run(&["status"]);
+    eprintln!("{first}");
+    for key in ["mode", "CPU", "GPU", "fans", "lighting", "battery"] {
+        line(&first, key);
+    }
+
+    // Modes, now and for charger / battery.
+    for m in ["quiet", "performance", "turbo", "eco", "balanced"] {
+        let s = sim.run(&["mode", m]);
+        assert!(line(&s, "mode").starts_with(&format!("mode      {m} ")), "{m}: {s}");
+    }
+    let s = sim.run(&["charger-mode", "turbo"]);
+    assert!(line(&s, "mode").contains("AC: turbo"), "{s}");
+    let s = sim.run(&["battery-mode", "quiet"]);
+    assert!(line(&s, "mode").contains("battery: quiet"), "{s}");
+    let s = sim.run(&["battery-mode", "eco"]);
+    assert!(line(&s, "mode").contains("battery: eco"), "{s}");
+
+    // Fans.
+    for f in ["max", "auto"] {
+        let s = sim.run(&["fan", f]);
+        assert!(line(&s, "fans").contains(f), "{f}: {s}");
+    }
+
+    // Keyboard lighting: every effect, then a colour and brightness.
+    for e in ["static", "breathing", "neon", "wave", "shifting", "zoom", "meteor", "twinkling"] {
+        let s = sim.run(&["light", e]);
+        assert!(line(&s, "lighting").contains(e), "{e}: {s}");
+    }
+    let s = sim.run(&["light", "static", "#00ff88", "40"]);
+    assert!(line(&s, "lighting").contains("static") && line(&s, "lighting").ends_with("40%"), "{s}");
+
+    // Rear logo and options.
+    sim.run(&["rear", "#ff0000", "60"]);
+    let s = sim.run(&["set", "battery_limit", "true"]);
+    assert!(line(&s, "battery").ends_with("true"), "{s}");
+    let s = sim.run(&["set", "battery_limit", "false"]);
+    assert!(line(&s, "battery").ends_with("false"), "{s}");
+    for (k, v) in [("boot_sound", "false"), ("kb_timeout", "true"), ("kb_off", "true"), ("kb_off", "false"), ("rear_off", "true"), ("rear_off", "false")] {
+        sim.run(&["set", k, v]);
+    }
+
+    // Mistakes are refused with the usage, and change nothing.
+    let before = sim.run(&["status"]);
+    for bad in [&["mode", "fastest"][..], &["light", "static", "#fff", "loud"], &["rear", "#fff", "x"], &["frobnicate"]] {
+        let o = sim.ctl(bad);
+        assert!(!o.status.success(), "{bad:?} was accepted");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("usage"), "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let o = sim.ctl(&["set", "no_such_option", "1"]);
+    assert!(!o.stderr.is_empty(), "the refusal says why");
+    assert!(!o.status.success(), "an unknown option was accepted");
+    assert_eq!(sim.run(&["status"]).lines().next(), before.lines().next());
+}

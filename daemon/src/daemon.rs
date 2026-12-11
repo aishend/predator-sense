@@ -1,6 +1,6 @@
 //! Service logic of AcerAgentService on top of hw.rs.
 
-use crate::{gpu::Gpu, hw, power, wmi::Wmi};
+use crate::{dptf, gpu::Gpu, hw, power, wmi::Wmi};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Instant};
@@ -91,6 +91,7 @@ pub struct Daemon {
     bus: Option<zbus::blocking::Connection>, // own system-bus connection for power-profiles-daemon
     slow: Option<(Instant, Value)>,           // EC-only sensors, refreshed at most every 10 s
     fw: Option<(Instant, Value)>,             // firmware-held settings, re-read at most every 30 s
+    dptf: Vec<dptf::Target>,                  // Acer's per-mode power limits, from the BIOS (empty if absent)
     pub dirty: bool, // state changed: emit StateChanged
 }
 
@@ -116,6 +117,19 @@ fn cpu_temp() -> Option<u32> {
         (read(&format!("{}/name", p.display()))? == "coretemp")
             .then(|| read(&format!("{}/temp1_input", p.display()))?.parse::<u32>().ok().map(|t| t / 1000))?
     })
+}
+
+fn load_dptf() -> Vec<dptf::Target> {
+    match dptf::load() {
+        Ok(t) => {
+            eprintln!("dptf: {} Acer targets in the firmware", t.len());
+            t
+        }
+        Err(e) => {
+            eprintln!("dptf: {e}; CPU power limits stay as the firmware set them");
+            Vec::new()
+        }
+    }
 }
 
 fn rgb(hex: &str) -> [u8; 3] {
@@ -155,6 +169,7 @@ impl Daemon {
             bus: if sim { None } else { zbus::blocking::Connection::system().ok() },
             slow: None,
             fw: None,
+            dptf: if sim { Vec::new() } else { load_dptf() },
         };
         match saved {
             Some(s) => {
@@ -171,6 +186,7 @@ impl Daemon {
                 d.save();
             }
         }
+        d.apply_dptf();
         Ok(d)
     }
 
@@ -233,6 +249,24 @@ impl Daemon {
             self.apply_light();
             self.apply_rear();
         }
+    }
+
+    /// Acer's CPU power limits for the mode the firmware is in now, as Windows' DTT sets them. Runs at
+    /// startup, after resume and on every ODVP change the firmware signals (see `dptf::watch`); the firmware
+    /// updates ODVP0 asynchronously after a mode change, so it is not read right after the WMI call.
+    pub fn apply_dptf(&mut self) {
+        let Some(t) = dptf::current(&self.dptf) else {
+            if !self.dptf.is_empty() {
+                eprintln!("dptf: no Acer target for ODVP0 {:?}", read(dptf::ODVP0));
+            }
+            return;
+        };
+        let changed = dptf::apply(t);
+        let (pl1, pl2, tcc) = dptf::applied();
+        eprintln!(
+            "dptf: {} (ODVP0 {:?}): set [{}], now PL1 {:?} mW, PL2 {:?} mW, TCC offset {:?}",
+            t.name, t.oem0, changed.join(", "), pl1, pl2, tcc
+        );
     }
 
     fn apply_oc(&mut self, force: bool) {
@@ -330,6 +364,8 @@ impl Daemon {
         };
         self.mode = None; // so the fans and lighting of that mode are applied too
         self.apply_mode(want);
+        // RAPL limits do not survive suspend. If the mode changed too, the ODVP event follows.
+        self.apply_dptf();
     }
 
     /// Mode changed outside the daemon (mode key through acer_wmi): follow it.
@@ -607,6 +643,14 @@ impl Daemon {
                 hw::set_rear(&self.w, rgb(&self.prof().rear.unwrap_or_default().color), 0)
             }
             "rear_off" => self.apply_rear(),
+            // same for the keyboard: brightness 0 now, the saved lighting back on resume
+            "kb_off" if b => {
+                if self.prof().light.is_none() {
+                    self.prof_mut().light = self.read_light();
+                }
+                hw::kb_effect(&self.w, hw::KEYBOARD, 0, 0, 0, 0, [0; 3])
+            }
+            "kb_off" => self.apply_light(),
             "usb_charging" | "usb_threshold" => {
                 let (on, thr) = hw::usb_charging(w).ok_or("cannot read USB charging")?;
                 if key == "usb_threshold" && ![10, 20, 30].contains(&n) {

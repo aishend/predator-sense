@@ -3,6 +3,7 @@
 //! polkit action org.predatorsense.control. `--simulate` fakes the firmware on the session bus.
 
 mod daemon;
+mod dptf;
 mod gpu;
 mod hw;
 mod power;
@@ -109,7 +110,26 @@ impl Bus {
     async fn state_changed(e: &SignalEmitter<'_>, state: &str) -> zbus::Result<()>;
 }
 
+/// Stop cleanly on SIGTERM/SIGINT (systemd stop, Ctrl-C): a normal exit, with a line in the journal. The
+/// signals are blocked here, before any thread starts, so only the waiting thread receives them.
+fn exit_on_signal() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig = 0;
+            libc::sigwait(&set, &mut sig);
+            eprintln!("predator-sensed: stopping (signal {sig})");
+            std::process::exit(0);
+        });
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    exit_on_signal();
     let sim = std::env::args().any(|a| a == "--simulate");
     let d = Daemon::new(sim).map_err(|e| format!("/dev/predator-wmi: {e} (is the predator_wmi module loaded?)"))?;
     let d = Arc::new(Mutex::new(d));
@@ -128,6 +148,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    // Acer's power limits follow the firmware's ODVP changes (mode key, app, plug/unplug).
+    if !sim {
+        let d4 = d.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = dptf::watch(|| d4.lock().unwrap().apply_dptf()) {
+                eprintln!("dptf: cannot watch kernel events: {e}");
+            }
+        });
+    }
 
     // Power profile picked in Noctalia (power-profiles-daemon) -> matching mode.
     if !sim {
