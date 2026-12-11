@@ -279,6 +279,9 @@ pub fn import_databases(tuning: &Path, ui: &Path, code: &[u8], dest: &Path) -> R
     let sample = assets.iter().find(|a| a.size == PROFILE_SIZE).ok_or(Error::Database("no headphone profiles".into()))?;
     let key = find_key(code, &sample.data, sample.size).ok_or(Error::NoKey)?;
     let tmp = dest.with_file_name(format!(".headphones-{}", std::process::id()));
+    if let Some(parent) = dest.parent() {
+        remove_stale(parent);
+    }
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("profiles")).map_err(|e| Error::Io(tmp.clone(), e))?;
 
@@ -354,10 +357,25 @@ fn entry_ending(zip: &Path, suffix: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::Extract(format!("no {suffix} in {}", zip.display())))
 }
 
+/// Remove the `.headphones-<pid>` work directories in `dir` whose process is gone: an import that was
+/// stopped half-way (Ctrl-C, a killed test) would otherwise leave hundreds of MB behind for good.
+pub fn remove_stale(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix(".headphones-")).and_then(|p| p.parse::<u32>().ok()) else { continue };
+        if pid != std::process::id() && !Path::new(&format!("/proc/{pid}")).exists() {
+            eprintln!("predator-audio: removing what an interrupted import left behind: {}", e.path().display());
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Import the headphone profiles from Acer's "XPERI DTS Utility" package into `dest`. The package nests
 /// the app three deep (zip, app bundle, app package); the intermediate files go to a temporary directory.
 pub fn import(zip: &Path, dest: &Path) -> Result<Vec<Product>, Error> {
     setup::verify_sha256(zip, SHA256).map_err(Error::Setup)?;
+    remove_stale(&setup::cache_dir());
     let work = setup::cache_dir().join(format!(".headphones-{}", std::process::id()));
     std::fs::create_dir_all(&work).map_err(|e| Error::Io(work.clone(), e))?;
     let result = (|| {
@@ -439,6 +457,23 @@ pub fn control(route: Route) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_work_directories_are_removed() {
+        let dir = std::env::temp_dir().join(format!("predator-audio-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // pid_max is at most 4194304: this process cannot exist. Ours, a live one (pid 1) and other names stay.
+        let (dead, mine, live) = (dir.join(".headphones-4194305"), dir.join(format!(".headphones-{}", std::process::id())), dir.join(".headphones-1"));
+        for d in [&dead, &mine, &live, &dir.join(".headphones-x"), &dir.join("profiles")] {
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+        }
+        super::remove_stale(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [".headphones-1".to_string(), format!(".headphones-{}", std::process::id()), ".headphones-x".into(), "profiles".into()]);
+        super::remove_stale(&dir.join("missing"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
     use aes::cipher::BlockCipherEncrypt;
 

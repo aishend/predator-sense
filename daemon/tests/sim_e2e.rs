@@ -168,6 +168,17 @@ fn predatorctl_report_has_every_section() {
     }
     assert!(text.contains(&format!("predatorctl {}", env!("CARGO_PKG_VERSION"))));
     std::fs::remove_file(&file).unwrap();
+
+    // Options and extra words are refused with the usage, and no file is written.
+    let dir = std::env::temp_dir().join(format!("predator-report-args-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for bad in [&["report", "--help"][..], &["report", "-o"], &["report", "a", "b"]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_predatorctl")).args(bad).current_dir(&dir).output().unwrap();
+        assert!(!o.status.success(), "{bad:?} was accepted");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("predatorctl report"), "{bad:?}: no usage");
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "a bad report call wrote a file");
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 /// `predatorctl dptf` reads the firmware's tables itself (no daemon, no root): on this laptop the four

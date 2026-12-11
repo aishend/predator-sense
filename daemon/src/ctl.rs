@@ -25,8 +25,12 @@ fn main() {
     if a == ["dptf"] {
         return dptf_report();
     }
-    if let ["report", rest @ ..] = a.as_slice() {
-        return report(rest.first().copied());
+    match a.as_slice() {
+        ["report"] => return report(None),
+        // A file name, never an option (`report --help` used to write a file called "--help").
+        ["report", f] if !f.starts_with('-') => return report(Some(f)),
+        ["report", ..] => fail(USAGE),
+        _ => {}
     }
     let bus = if std::env::var_os("PREDATOR_SIM").is_some() { zbus::blocking::Connection::session() } else { zbus::blocking::Connection::system() };
     let conn = bus.unwrap_or_else(|e| fail(&e.to_string()));
