@@ -1,0 +1,14 @@
+[Unit]
+Description=DTS:X Ultra sound for the Acer Predator PHN16-72 (Acer's DTS engine on PipeWire)
+# Runs its own PipeWire client process with the filter; WirePlumber puts it in front of the default output.
+After=pipewire.service wireplumber.service
+BindsTo=pipewire.service
+
+[Service]
+ExecStart=/usr/bin/predator-audio run
+Restart=on-failure
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=pipewire.service
